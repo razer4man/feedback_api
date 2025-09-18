@@ -1,0 +1,8 @@
+name: 'Feedback API'
+type: module
+description: 'Sends Service Quality Assessment Webform data to external ASSOMI API in XML format.'
+core_version_requirement: ^10
+package: Custom
+dependencies:
+  - drupal:webform
+  - drupal:system
