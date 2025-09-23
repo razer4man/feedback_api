@@ -60,98 +60,161 @@ class FeedbackApiHandler extends WebformHandlerBase {
   /**
    * {@inheritdoc}
    */
-  public function submitForm(array &$form, FormStateInterface $form_state, WebformSubmissionInterface $webform_submission) {
-    // Get some data from the form
-    $data = $webform_submission->getData();
-
-    // Extract the required fields
-    $grade = $data['grade'] ?? '';
-    $comment = $data['comment'] ?? '';
-    $offers = $data['offers'] ?? '';
-
-    // Get id_sms grom the GET-parameter
+  public function alterForm(array &$form, FormStateInterface $form_state, WebformSubmissionInterface $webform_submission) {
+    // Get curent request
     $current_request = $this->requestStack->getCurrentRequest();
-    $id_sms = $current_request->query->get('id_sms', ''); // '' - default value
+    $id_sms = $current_request->query->get('idSms', '');
 
-    // For get the form's ID save a submission if not
-    if (!$webform_submission->id()) {
-      $webform_submission->save();
+    // Check for 'id_sms' into the form
+    if (!isset($form['elements']['id_sms'])) {
+      // Add hidden field
+      $form['elements']['id_sms'] = [
+        '#type' => 'hidden',
+        '#title' => $this->t('ID SMS'),
+        '#default_value' => $id_sms,
+      ];
+    } else {
+      // If it is, set the value
+      $form['elements']['id_sms']['#default_value'] = $id_sms;
     }
+  }
 
-    $submission_id = $webform_submission->id();
+/**
+ * {@inheritdoc}
+ */
+public function submitForm(array &$form, FormStateInterface $form_state, WebformSubmissionInterface $webform_submission) {
+  // Get somedata from the form
+  $data = $webform_submission->getData();
 
-    // In case of the form's ID are not declared
-    if (!$submission_id) {
-      $submission_id = 'TEMP_' . uniqid();
-      \Drupal::logger('feedback_api')->warning('Submission ID not available, using temporary ID: @id', ['@id' => $submission_id]);
-    }
+  // Get id_sms from the form
+  $id_sms = $data['id_sms'] ?? '';
 
-    // Get current date and time
-    $sysTime = date('d.m.Y H:i:s');
+  if (empty($id_sms)) {
+    \Drupal::messenger()->addError($this->t('ID SMS не указан. Отправка невозможна.'));
+    $form_state->setRebuild();
+    return;
+  }
 
-    // Make an XML message
-    $xml = <<<XML
-<?xml version="1.0" encoding="UTF-8"?>
-<body>
-    <header>
-        <branch>7</branch>
-        <system>4</system>
-        <code_msg>{$submission_id}</code_msg>
-        <sysTime>{$sysTime}</sysTime>
-        <name>SetQualityAssessmentRating</name>
-        <isTest>0</isTest>
-    </header>
-    <params>
-        <grade>{$grade}</grade>
-        <comment><![CDATA[{$comment}]]></comment>
-        <offers><![CDATA[{$offers}]]></offers>
-        <id_sms>{$id_sms}</id_sms>
-    </params>
-</body>
-XML;
+  // Get current form's ID
+  $webform_id = $webform_submission->getWebform()->id();
 
-    // Initialization of cURL
-    $ch = curl_init();
+  // Make a direct SQL request to the data table 
+  $connection = \Drupal::database();
+  $query = $connection->select('webform_submission_data', 'wsd')
+    ->fields('wsd', ['sid'])
+    ->condition('wsd.webform_id', $webform_id)
+    ->condition('wsd.name', 'id_sms')
+    ->condition('wsd.value', $id_sms);
 
-    // Set cURL
-    curl_setopt_array($ch, [
-      CURLOPT_URL => '', // - feel with the API-endpoint
-      CURLOPT_POST => true,
-      CURLOPT_POSTFIELDS => $xml,
-      CURLOPT_HTTPHEADER => [
-        'Content-Type: application/xml; charset=UTF-8',
-        'Content-Length: ' . strlen($xml),
-      ],
-      CURLOPT_RETURNTRANSFER => true,
-      CURLOPT_TIMEOUT => 30,
-      CURLOPT_CONNECTTIMEOUT => 10,
-      CURLOPT_HEADER => false,
+  $existing_submission_ids = $query->execute()->fetchCol();
+
+  $current_user = \Drupal::currentUser();
+  $is_admin = $current_user->hasPermission('administer webform submission');
+
+  if (!empty($existing_submission_ids) && !$is_admin) {
+    \Drupal::messenger()->addError($this->t('Форма с ID SMS @id уже была отправлена. Повторная отправка невозможна.', [
+      '@id' => $id_sms,
+    ]));
+    \Drupal::logger('feedback_api')->warning('Duplicate submission attempt by user @uid with id_sms: @id', [
+      '@uid' => $current_user->id(),
+      '@id' => $id_sms,
     ]);
+    $form_state->setRebuild();
+    return;
+  }
 
-    // Make a request
-    $response = curl_exec($ch);
-    $http_code = curl_getinfo($ch, CURLINFO_HTTP_CODE);
-    $curl_error = curl_error($ch);
+  // Extract the rest of the fields
+  $grade = $data['grade'] ?? '';
+  $comment = $data['comment'] ?? '';
+  $offers = $data['offers'] ?? '';
 
-    // Close the connection
-    curl_close($ch);
+  // In case of the submission not yet preserved, then save it to get the ID
+  if (!$webform_submission->id()) {
+    $webform_submission->save();
+  }
 
-    // Logging
-    if ($curl_error) {
-      \Drupal::logger('feedback_api')->error('cURL error: @error', ['@error' => $curl_error]);
-    } elseif ($http_code >= 200 && $http_code < 300) {
+  $submission_id = $webform_submission->id();
+
+  // In case of the ID is still not assigned
+  if (!$submission_id) {
+    $submission_id = 'TEMP_' . uniqid();
+    \Drupal::logger('feedback_api')->warning('Submission ID not available, using temporary ID: @id', ['@id' => $submission_id]);
+  }
+
+  // Current date and time
+  $sysTime = date('d.m.Y H:i:s');
+
+  // XML
+  $xml = <<<XML
+  <?xml version="1.0" encoding="UTF-8"?>
+  <body>
+      <header>
+          <branch>7</branch>
+          <system>4</system>
+          <code_msg>{$submission_id}</code_msg>
+          <sysTime>{$sysTime}</sysTime>
+          <name>SetQualityAssessmentRating</name>
+          <isTest>0</isTest>
+      </header>
+      <params>
+          <grade>{$grade}</grade>
+          <comment><![CDATA[{$comment}]]></comment>
+          <offers><![CDATA[{$offers}]]></offers>
+          <id_sms>{$id_sms}</id_sms>
+      </params>
+  </body>
+  XML;
+
+  // cURL initialization
+  $ch = curl_init();
+
+  curl_setopt_array($ch, [
+    CURLOPT_URL => '', // - feel with the API-endpoint
+    CURLOPT_POST => true,
+    CURLOPT_POSTFIELDS => $xml,
+    CURLOPT_HTTPHEADER => [
+      'Content-Type: application/xml; charset=UTF-8',
+      'Content-Length: ' . strlen($xml),
+    ],
+    CURLOPT_RETURNTRANSFER => true,
+    CURLOPT_TIMEOUT => 30,
+    CURLOPT_CONNECTTIMEOUT => 10,
+    CURLOPT_HEADER => false,
+  ]);
+
+  $response = curl_exec($ch);
+  $http_code = curl_getinfo($ch, CURLINFO_HTTP_CODE);
+  $curl_error = curl_error($ch);
+
+  curl_close($ch);
+
+  // Logging
+  if ($curl_error) {
+    \Drupal::logger('feedback_api')->error('cURL error: @error', ['@error' => $curl_error]);
+  } elseif ($http_code >= 200 && $http_code < 300) {
+    if (!empty($existing_submission_ids) && $is_admin) {
+      \Drupal::logger('feedback_api')->notice('Admin @uid resent feedback with existing id_sms: @id. Submission ID: @sid, HTTP @code', [
+        '@uid' => $current_user->id(),
+        '@id' => $id_sms,
+        '@sid' => $submission_id,
+        '@code' => $http_code,
+      ]);
+      \Drupal::messenger()->addWarning($this->t('Форма с ID SMS @id была отправлена повторно (администратор).', ['@id' => $id_sms]));
+    } else {
       \Drupal::logger('feedback_api')->notice('Feedback sent successfully. Submission ID: @sid, id_sms: @sms, HTTP @code', [
         '@sid' => $submission_id,
         '@sms' => $id_sms,
         '@code' => $http_code,
       ]);
-    } else {
-      \Drupal::logger('feedback_api')->warning('API returned HTTP @code. Response: @response', [
-        '@code' => $http_code,
-        '@response' => substr($response, 0, 500),
-      ]);
+      \Drupal::messenger()->addStatus($this->t('Спасибо! Ваши данные успешно отправлены.'));
     }
+  } else {
+    \Drupal::logger('feedback_api')->warning('API returned HTTP @code. Response: @response', [
+      '@code' => $http_code,
+      '@response' => substr($response, 0, 500),
+    ]);
   }
+}
 
   /**
    * {@inheritdoc}
